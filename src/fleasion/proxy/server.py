@@ -574,6 +574,10 @@ class _ExplicitTunnelConnectResult:
 
 _EXPLICIT_TUNNEL_CONNECT_TIMEOUT = 10.0
 _EXPLICIT_TUNNEL_MAX_CANDIDATES = 3
+_HEADER_IDLE_TIMEOUT = 15.0
+# The HTTP/2 bridge exposes a buffered response only once its whole body has
+# arrived, so waiting for its status line is really waiting for the full body
+_H2_BUFFERED_RESPONSE_TIMEOUT = 120.0
 
 
 async def _open_explicit_proxy_tunnel(
@@ -861,13 +865,22 @@ def _make_proxy_error_response(status_code: int, message: str) -> bytes:
     ).encode('ascii') + body
 
 
-async def _read_headers_raw(reader: asyncio.StreamReader) -> Optional[RawHeaders]:
-    """Read one HTTP header block, preserving the exact wire header bytes."""
+async def _read_headers_raw(
+    reader: asyncio.StreamReader, line_timeout: float | None = _HEADER_IDLE_TIMEOUT
+) -> RawHeaders | None:
+    """Read one HTTP header block, preserving the exact wire header bytes.
+
+    ``line_timeout`` bounds the wait for each header line; ``None`` waits for EOF.
+    """
     raw = bytearray()
 
     while True:
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+            line = (
+                await reader.readline()
+                if line_timeout is None
+                else await asyncio.wait_for(reader.readline(), timeout=line_timeout)
+            )
         except Exception:
             return None
         if not line:
@@ -2392,10 +2405,13 @@ class FleasionProxy:
         )
 
     def batch_route_change_event(self) -> asyncio.Event:
-        """Return the current event for pending asset-batch completion."""
-        event = self._batch_routes_event
-        self._batch_routes_event = asyncio.Event()
-        return event
+        """Return the event that the next completed asset-delivery batch sets.
+
+        Waiters must all hold the same event; swapping it here would leave them
+        waiting on an event nobody sets, costing every CDN request the full
+        route-wait deadline while any batch is in flight.
+        """
+        return self._batch_routes_event
 
     def _signal_batch_route_change(self) -> None:
         """Wake CDN requests waiting for a completed asset-delivery batch."""
@@ -2546,6 +2562,11 @@ class FleasionProxy:
         up_writer: Optional[asyncio.StreamWriter] = None
         upstream_failure_hint_logged = False
         supplied_upstream_used = False
+        upstream_header_timeout: float | None = (
+            _H2_BUFFERED_RESPONSE_TIMEOUT
+            if upstream is not None and upstream.method == 'authenticated_h2'
+            else _HEADER_IDLE_TIMEOUT
+        )
 
         async def ensure_upstream(path_for_log: str) -> bool:
             nonlocal up_reader, up_writer, upstream_failure_hint_logged
@@ -3123,7 +3144,9 @@ class FleasionProxy:
                     break
 
                 # Read upstream response
-                resp_result = await _read_headers_raw(up_reader)
+                resp_result = await _read_headers_raw(
+                    up_reader, line_timeout=upstream_header_timeout
+                )
                 if resp_result is None:
                     break
                 resp_raw = resp_result

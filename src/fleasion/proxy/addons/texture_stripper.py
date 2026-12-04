@@ -49,6 +49,9 @@ _GZIP_MAGIC = b'\x1f\x8b'
 _SYNTHETIC_CDN_PATH_PREFIX = '/__fleasion__/asset/'
 _SYNTHETIC_CDN_ROUTE_LIMIT = 8192
 _SYNTHETIC_CDN_HOSTS = frozenset({'fts.rbxcdn.com', 'contentdelivery.roblox.com'})
+# A batch whose upstream response is lost would otherwise keep CDN requests
+# waiting for its routes for the rest of the session
+_PENDING_ROUTE_TTL_SECONDS = 30.0
 
 
 def is_synthetic_cdn_request(host: str, path: str) -> bool:
@@ -449,6 +452,7 @@ class TextureStripper:
     # Shared singleton state (class-level)
     _lock: Lock = Lock()
     _pending: Dict[str, Tuple[str, str]] = {}  # requestId -> (kind, value)
+    _pending_queued_at: Dict[str, float] = {}  # requestId -> monotonic queue time
     _cdn_redirects: Dict[str, str] = {}  # base_cdn_url -> redirect_url
     _local_redirects: Dict[str, str] = {}  # base_cdn_url -> local_path
     _solidmodel_injections: Dict[str, str] = {}  # base_cdn_url -> obj_path
@@ -561,6 +565,7 @@ class TextureStripper:
                 'synthetic': len(cls._synthetic_routes),
             }
             cls._pending.clear()
+            cls._pending_queued_at.clear()
             cls._local_redirects.clear()
             cls._cdn_redirects.clear()
             cls._solidmodel_injections.clear()
@@ -600,6 +605,7 @@ class TextureStripper:
             if generation is None or generation != self._routes_generation:
                 return False
             self._pending[req_id] = value
+            self._pending_queued_at[req_id] = time.monotonic()
             return True
 
     def _queue_anim_pending(self, req_id: str, value: Tuple[str, str]) -> bool:
@@ -610,6 +616,7 @@ class TextureStripper:
                 return False
             with self._anim_lock:
                 self._anim_local_pending[req_id] = value
+            self._pending_queued_at[req_id] = time.monotonic()
             return True
 
     def set_cache_scraper(self, scraper) -> None:
@@ -1978,6 +1985,7 @@ class TextureStripper:
                 if not base_locs or not pending_key:
                     continue
                 url_type, url_value = self._pending.pop(pending_key)
+                self._pending_queued_at.pop(pending_key, None)
                 if url_type == 'cdn':
                     if not (
                         self._synthetic_cdn_enabled
@@ -2023,6 +2031,27 @@ class TextureStripper:
         return None
 
     # CDN request check (called from server MITM thread for Roblox CDN hosts)
+
+    def has_cdn_route(self, host: str, path: str) -> bool:
+        """Report whether a CDN request needs feature processing, keeping its route.
+
+        The HTTP/2 streaming path calls this to decide whether a request can be
+        forwarded untouched. Unlike :func:`check_cdn_request` it never consumes
+        a one-shot route, so the feature engine still finds it later.
+        """
+        self._sync_replacements_generation()
+        base_url = f'https://{host}{path}'.split('?', 1)[0]
+        if is_synthetic_cdn_request(host, path):
+            return True
+        with self._lock:
+            if (
+                base_url in self._local_redirects
+                or base_url in self._cdn_redirects
+                or base_url in self._solidmodel_injections
+            ):
+                return True
+        with self._anim_lock:
+            return base_url in self._anim_rig_local
 
     def check_cdn_request(self, host: str, path: str) -> Optional[Tuple[str, str]]:
         """Returns ('local'|'cdn'|'solid'|'solid_v3'|'anim_rig', value) or None.
@@ -2094,7 +2123,31 @@ class TextureStripper:
         """
         self._sync_replacements_generation()
         with self._lock:
-            return bool(self._pending)
+            stale = self._discard_stale_pending_locked()
+            pending = bool(self._pending)
+        if stale:
+            log_buffer.log(
+                'CDN',
+                f'Discarded {format_count(stale, "stale pending route")} '
+                f'(no batch response within {int(_PENDING_ROUTE_TTL_SECONDS)}s)',
+            )
+        return pending
+
+    def _discard_stale_pending_locked(self) -> int:
+        """Drop queued routes whose batch response never arrived.
+
+        The caller must hold ``_lock``. Returns how many routes were dropped.
+        """
+        deadline = time.monotonic() - _PENDING_ROUTE_TTL_SECONDS
+        stale = [key for key, queued_at in self._pending_queued_at.items() if queued_at <= deadline]
+        for key in stale:
+            self._pending.pop(key, None)
+            del self._pending_queued_at[key]
+        if stale:
+            with self._anim_lock:
+                for key in stale:
+                    self._anim_local_pending.pop(key, None)
+        return len(stale)
 
     # SolidModel response injection (called from server MITM thread)
 
