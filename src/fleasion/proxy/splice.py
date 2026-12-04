@@ -599,6 +599,15 @@ class SpliceConnection:
             f'passthrough_reason={self._passthrough_reason or "none"}'
         )
 
+    def traffic_summary(self) -> str:
+        """Report decrypted traffic volume and lifetime without logging payloads."""
+        return (
+            f'elapsed_ms={int((time.monotonic() - self._started_at) * 1000)} '
+            f'client_bytes={self._plain_bytes["CLIENT"]} '
+            f'server_bytes={self._plain_bytes["SERVER"]} '
+            f'http={self._http_started}'
+        )
+
     async def run(self, proxy: FleasionProxy, host: str) -> None:
         """Run the duplex TLS splice and dispatch plaintext to the proxy engine.
 

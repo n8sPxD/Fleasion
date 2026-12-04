@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
 if TYPE_CHECKING:
     from .addons.cache_scraper import CacheScraper
@@ -49,7 +49,12 @@ from .asset_batch import (
     encode_v3_response,
 )
 from .addons.texture_stripper import is_synthetic_cdn_request
-from .asset_delivery import direct_asset_id, is_asset_batch_path, is_direct_asset_path
+from .asset_delivery import (
+    direct_asset_id,
+    is_asset_batch_path,
+    is_asset_prewarm_path,
+    is_direct_asset_path,
+)
 from .h2_transport import H2FeatureBridge
 from .splice import SpliceConnection, read_client_hello
 from .splice_keys import KeyProvider
@@ -843,6 +848,15 @@ def _body_log_snippet(body: bytes, limit: int = 256) -> str:
 
 def _is_empty_json_array(body: bytes) -> bool:
     return body.strip() == b'[]'
+
+
+def _json_list_length(body: bytes) -> int:
+    """Return the length of a JSON array body, or ``-1`` when it is not one."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return -1
+    return len(cast('list[object]', parsed)) if isinstance(parsed, list) else -1
 
 
 def _make_proxy_error_response(status_code: int, message: str) -> bytes:
@@ -2306,6 +2320,11 @@ class FleasionProxy:
                     f'TLS connection for {host} used transparent passthrough '
                     f'({connection.passthrough_reason})',
                 )
+            else:
+                log_buffer.log(
+                    'ProxyPerf',
+                    f'TLS splice closed for {host}: {connection.traffic_summary()}',
+                )
         except (OSError, ValueError, TimeoutError) as exc:
             log_buffer.log(
                 'Proxy',
@@ -2838,6 +2857,25 @@ class FleasionProxy:
                     and is_asset_batch_path(path)
                 )
                 is_v3_batch = path.split('?', 1)[0].rstrip('/') == '/v3/assets/batch'
+                if (
+                    host == ASSET_DELIVERY_HOST
+                    and method.upper() == 'POST'
+                    and is_asset_prewarm_path(path)
+                    and any(replacements_tuple)  # pyright: ignore[reportUnknownArgumentType]
+                ):
+                    # A prewarm bundle pre-resolves assets without any later batch
+                    # request, which would bypass every removal and replacement
+                    log_buffer.log(
+                        'Proxy',
+                        f'Blocked asset prewarm while asset rules are active '
+                        f'(body_bytes={len(req_body_raw)} '
+                        f'body={_body_log_snippet(_decompress_body(req_body_raw, req_headers))!r})',
+                    )
+                    writer.write(_make_local_response(404))
+                    await writer.drain()
+                    if not _keep_alive(req_first, req_headers):
+                        break
+                    continue
                 v3_request_context = None
                 bypass_custom_fflags = (
                     req_headers.get(_BROWSER_BYPASS_CUSTOM_FFLAGS_HEADER, b'').strip() == b'1'
@@ -2877,6 +2915,19 @@ class FleasionProxy:
                     and method.upper() in ('GET', 'HEAD')
                     and is_direct_asset_path(path)
                 ):
+                    if self.texture_stripper.is_direct_asset_removed(
+                        path,
+                        replacements_tuple,  # pyright: ignore[reportUnknownArgumentType]
+                    ):
+                        log_buffer.log(
+                            'Remover',
+                            f'Removed {direct_asset_id(path) or ""} (unbatched)',
+                        )
+                        writer.write(_make_local_response(404))
+                        await writer.drain()
+                        if not _keep_alive(req_first, req_headers):
+                            break
+                        continue
                     updated_path = self.texture_stripper.rewrite_direct_asset_id(
                         path, replacements_tuple
                     )
@@ -3005,8 +3056,23 @@ class FleasionProxy:
                         normalized = decode_v3_request(req_body_plain)
                         if normalized is None:
                             decoded_batch = False
+                            log_buffer.log(
+                                'Proxy',
+                                f'Asset batch {path.split("?", 1)[0]} forwarded unmodified: '
+                                f'V3 envelope not recognized (body_bytes={len(req_body_plain)} '
+                                f'body={_body_log_snippet(req_body_plain)!r})',
+                            )
                         else:
                             addon_request, v3_request_context = normalized
+                    elif _json_list_length(addon_request) < 0:
+                        # Rules only apply to a parsed list, so a body that stays
+                        # compressed or uses another shape would skip them silently
+                        log_buffer.log(
+                            'Proxy',
+                            f'Asset batch {path.split("?", 1)[0]} forwarded unmodified: '
+                            f'body is not a JSON list (body_bytes={len(req_body_plain)} '
+                            f'body={_body_log_snippet(req_body_plain)!r})',
+                        )
                     # Unique ID for this specific batch request/response pair.
                     # Keyed into _pending as f'{batch_id}_{req_id}' so parallel
                     # connections using the same req_id integers don't collide —

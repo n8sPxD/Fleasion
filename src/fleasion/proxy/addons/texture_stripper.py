@@ -12,11 +12,12 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Dict, Optional, Tuple
+from typing import ClassVar, Dict, Optional, Tuple
 from urllib.parse import parse_qsl, urlparse, urlsplit
 
 from ...utils import APP_CACHE_DIR, format_count, log_buffer
@@ -46,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 _GZIP_MAGIC = b'\x1f\x8b'
+type ReplacementRules = tuple[
+    dict[int | str, int], set[int | str], dict[int | str, str], dict[int | str, str]
+]
 _SYNTHETIC_CDN_PATH_PREFIX = '/__fleasion__/asset/'
 _SYNTHETIC_CDN_ROUTE_LIMIT = 8192
 _SYNTHETIC_CDN_HOSTS = frozenset({'fts.rbxcdn.com', 'contentdelivery.roblox.com'})
@@ -538,6 +542,9 @@ class TextureStripper:
         80: 'CodeSnippet',
     }
     _REVERSE: Dict[str, int] = {name.lower(): tid for tid, name in ASSET_TYPES.items()}
+    _AUDIO_ASSET_TYPE_ID = 3
+    _AUDIO_TYPE_NAMES = frozenset({'audio', 'sound'})
+    _unsilenced_types_logged: ClassVar[set[str]] = set()
 
     def __init__(self, config_manager) -> None:
         self.config_manager = config_manager
@@ -1235,47 +1242,83 @@ class TextureStripper:
         return mapped in self._ANIM_TYPE_IDS
 
     @staticmethod
-    def rewrite_direct_asset_id(path: str, replacements_tuple: tuple) -> str:
-        """Apply exact ID swaps to unbatched asset-delivery requests."""
+    def _direct_asset_request_id(path: str) -> tuple[int, tuple[int, int]] | None:
+        """Return ``(asset_id, digit_span)`` of an unbatched request, if unambiguous."""
         parsed = urlparse(path)
         id_path = re.fullmatch(r'/v[12]/assetId/([0-9]+)/?', parsed.path)
         if id_path is not None:
             if any(key == 'id' for key, _ in parse_qsl(parsed.query, keep_blank_values=True)):
-                return path
-            original_id = int(id_path.group(1))
-            start, end = id_path.span(1)
-        else:
-            if parsed.path.rstrip('/') not in ('/v1/asset', '/v2/asset'):
-                return path
-            matches = list(re.finditer(r'([?&])id=([0-9]+)(?=&|$)', path))
-            if len(matches) != 1:
-                return path
-            match = matches[0]
-            ids = [
-                value
-                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-                if key == 'id'
-            ]
-            if ids != [match.group(2)]:
-                return path
-            original_id = int(match.group(2))
-            start, end = match.span(2)
+                return None
+            return int(id_path.group(1)), id_path.span(1)
+        if parsed.path.rstrip('/') not in {'/v1/asset', '/v2/asset'}:
+            return None
+        matches = list(re.finditer(r'([?&])id=([0-9]+)(?=&|$)', path))
+        if len(matches) != 1:
+            return None
+        match = matches[0]
+        ids = [
+            value for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key == 'id'
+        ]
+        if ids != [match.group(2)]:
+            return None
+        return int(match.group(2)), match.span(2)
 
-        replacements, removals, cdn_replacements, local_replacements = replacements_tuple
+    @staticmethod
+    def _direct_asset_replacement(
+        original_id: int, replacements_tuple: ReplacementRules
+    ) -> int | None:
+        """Return the usable ID swap configured for *original_id*, or ``None``."""
+        replacement_id = replacements_tuple[0].get(original_id)
+        if (
+            replacement_id is None
+            or replacement_id in {0, 1, original_id}
+            or replacement_id in TextureStripper._predownloaded
+        ):
+            return None
+        return replacement_id
+
+    @classmethod
+    def _direct_asset_swap(
+        cls, original_id: int, replacements_tuple: ReplacementRules
+    ) -> int | None:
+        """Return the ID swap for an unbatched request, or ``None`` when it stays put."""
+        _, removals, cdn_replacements, local_replacements = replacements_tuple
         if (
             original_id in removals
             or original_id in local_replacements
             or original_id in cdn_replacements
         ):
+            return None
+        return cls._direct_asset_replacement(original_id, replacements_tuple)
+
+    @classmethod
+    def rewrite_direct_asset_id(cls, path: str, replacements_tuple: ReplacementRules) -> str:
+        """Apply exact ID swaps to unbatched asset-delivery requests."""
+        found = cls._direct_asset_request_id(path)
+        if found is None:
             return path
-        replacement_id = replacements.get(original_id)
-        if (
-            replacement_id is None
-            or replacement_id in (0, 1, original_id)
-            or replacement_id in TextureStripper._predownloaded
-        ):
+        original_id, (start, end) = found
+        replacement_id = cls._direct_asset_swap(original_id, replacements_tuple)
+        if replacement_id is None:
             return path
         return f'{path[:start]}{replacement_id}{path[end:]}'
+
+    @classmethod
+    def is_direct_asset_removed(cls, path: str, replacements_tuple: ReplacementRules) -> bool:
+        """Whether an unbatched request targets an ID that only a removal rule matches."""
+        found = cls._direct_asset_request_id(path)
+        if found is None:
+            return False
+        original_id = found[0]
+        _, removals, cdn_replacements, local_replacements = replacements_tuple
+        if original_id not in removals:
+            return False
+        # A replacement of any kind wins over removal, exactly like batch requests
+        return (
+            original_id not in cdn_replacements
+            and original_id not in local_replacements
+            and cls._direct_asset_replacement(original_id, replacements_tuple) is None
+        )
 
     def _issue_synthetic_location_locked(self, item: dict, kind: str, target: str) -> bool:
         """Assign a request-specific CDN URL for one replacement representation."""
@@ -1307,7 +1350,7 @@ class TextureStripper:
         self,
         body: bytes,
         req_headers: dict,
-        replacements_tuple: tuple,
+        replacements_tuple: ReplacementRules,
         batch_id: str = '',
     ) -> tuple[bytes, bytes]:
         """Modify batch JSON: removals, ID replacements, CDN/local routing.
@@ -1462,9 +1505,15 @@ class TextureStripper:
                     _slot_target_ids.add(int(_pk))
         _texpack_request_slots = self._build_texpack_request_slot_map(data, _slot_target_ids)
 
+        # Silenced removals join the synthetic local routes, so never mutate the
+        # config-owned mapping
+        local_replacements = dict(local_replacements)  # pyright: ignore[reportUnknownArgumentType]
+        silence_path = self._get_silence_path()
         orig_len = len(data)
         filtered_data = []
         filtered_slots: dict[int, int] = {}
+        silenced = 0
+        silenced_types: set[str] = set()
         for old_idx, e in enumerate(data):
             if not isinstance(e, dict):
                 continue
@@ -1487,13 +1536,30 @@ class TextureStripper:
                 for source in (replacements, cdn_replacements, local_replacements)
             )
             if not has_replacement and self._should_remove(e, removals, map_index):
-                continue
+                if silence_path is None:
+                    continue
+                silence_key = self._silence_route_key(e, aid)  # pyright: ignore[reportUnknownArgumentType]
+                # A dropped sound is a retryable "No response from AD" for Roblox,
+                # so games keep re-requesting it; silence loads once and succeeds
+                if silence_key is None:
+                    self._log_unsilenced_removal(e)  # pyright: ignore[reportUnknownArgumentType]
+                    continue
+                local_replacements[silence_key] = silence_path
+                synthetic_slot_removals.add(silence_key)
+                silenced += 1
+                silenced_types.add(self._entry_type_label(e))  # pyright: ignore[reportUnknownArgumentType]
             new_idx = len(filtered_data)
             filtered_data.append(e)
             if old_idx in _texpack_request_slots:
                 filtered_slots[new_idx] = _texpack_request_slots[old_idx]
         data = filtered_data
         _texpack_request_slots = filtered_slots
+        if silenced:
+            log_buffer.log(
+                'Remover',
+                f'Silenced {format_count(silenced, "audio asset")} '
+                f'(removed audio loads bundled silence; types={", ".join(sorted(silenced_types))})',
+            )
         if len(data) < orig_len:
             log_buffer.log('Remover', f'Removed {format_count(orig_len - len(data), "asset")}')
             modified = True
@@ -2743,6 +2809,54 @@ class TextureStripper:
         except Exception as exc:
             log_buffer.log('TexPack', f'Failed to convert blank placeholder to KTX2: {exc}')
         return None
+
+    @staticmethod
+    def _get_silence_path() -> str | None:
+        """Return the silent OGG bundled with the modifications module, if present."""
+        bundle_root = getattr(sys, '_MEIPASS', None) if getattr(sys, 'frozen', False) else None
+        if bundle_root:
+            base = Path(bundle_root) / 'fleasion' / 'modifications' / 'bundled'
+        else:
+            base = Path(__file__).resolve().parent.parent.parent / 'modifications' / 'bundled'
+        silence = base / 'empty.ogg'
+        return str(silence) if silence.is_file() else None
+
+    def _silence_route_key(self, e: dict[str, object], aid: object) -> int | None:
+        """Return the key a removal-matched audio item can be silenced under.
+
+        Local routes are keyed by ``requestId``, so entries without one must
+        still be dropped from the batch, and ``None`` means "not silenceable".
+        """
+        if isinstance(aid, bool) or not isinstance(aid, int) or not e.get('requestId'):
+            return None
+        at_name = str(e.get('assetType', '')).lower()
+        is_audio = (
+            e.get('assetTypeId') == self._AUDIO_ASSET_TYPE_ID
+            or at_name in self._AUDIO_TYPE_NAMES
+            or self._REVERSE.get(at_name) == self._AUDIO_ASSET_TYPE_ID
+        )
+        return aid if is_audio else None
+
+    @staticmethod
+    def _entry_type_label(e: dict[str, object]) -> str:
+        """Return the asset type a request item declares, for diagnostics."""
+        return str(e.get('assetType', e.get('assetTypeId', '?')))
+
+    @classmethod
+    def _log_unsilenced_removal(cls, e: dict[str, object]) -> None:
+        """Log each unseen request shape of a removal that silence could not cover."""
+        signature = (
+            f'assetType={e.get("assetType")!r} assetTypeId={e.get("assetTypeId")!r} '
+            f'requestId={"yes" if e.get("requestId") else "no"}'
+        )
+        if signature in cls._unsilenced_types_logged:
+            return
+        cls._unsilenced_types_logged.add(signature)
+        log_buffer.log(
+            'Remover',
+            'Removed without silence (request item does not declare an audio type): '
+            f'{signature} assetId={e.get("assetId")}',
+        )
 
     def _get_type_keys(self, e: dict) -> list:
         keys = []

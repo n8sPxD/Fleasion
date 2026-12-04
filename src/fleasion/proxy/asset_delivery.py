@@ -10,13 +10,22 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
+_BATCH_PATHS = frozenset({'/v1/assets/batch', '/v2/assets/batch', '/v3/assets/batch'})
+_ASSET_PREWARM_PATH = '/v3/assets/prewarm'
+
+
+def _request_path(path: str) -> str:
+    return urlsplit(path).path.rstrip('/')
+
+
 def is_asset_batch_path(path: str) -> bool:
     """Recognize V1/V2/V3 batch endpoints without substring matching."""
-    return urlsplit(path).path.rstrip('/') in {
-        '/v1/assets/batch',
-        '/v2/assets/batch',
-        '/v3/assets/batch',
-    }
+    return _request_path(path) in _BATCH_PATHS
+
+
+def is_asset_prewarm_path(path: str) -> bool:
+    """Recognize the asset-delivery prewarm endpoint."""
+    return _request_path(path) == _ASSET_PREWARM_PATH
 
 
 _DIRECT_ASSET_ID_PATH = re.compile(r'/v[12]/assetId/([0-9]+)/?\Z')
