@@ -59,3 +59,27 @@ def test_key_provider_reuses_one_candidate_for_every_label(
 
     asyncio.run(run())
     assert scans == [set(), {0x1000}, {0x1000, 0x2000}]
+
+
+def test_key_provider_does_not_rescan_a_failed_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scans = 0
+
+    monkeypatch.setattr(splice_keys, 'find_roblox_pid', lambda: 123)
+
+    def scan(*_args: object, **_kwargs: object) -> ConnectionCandidate | None:
+        nonlocal scans
+        scans += 1
+        return None
+
+    monkeypatch.setattr(splice_keys, 'scan_connection_candidate', scan)
+    provider = KeyProvider()
+
+    async def run() -> None:
+        assert await provider.get(_CLIENT_RANDOM, 'CLIENT_TRAFFIC_SECRET_0') == b''
+        assert await provider.get(_CLIENT_RANDOM, 'SERVER_TRAFFIC_SECRET_0') == b''
+        assert await provider.get(_CLIENT_RANDOM, 'CLIENT_TRAFFIC_SECRET_0') == b''
+
+    asyncio.run(run())
+    assert scans == 1

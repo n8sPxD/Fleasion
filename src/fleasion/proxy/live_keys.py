@@ -13,6 +13,8 @@ import hmac
 import struct
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from .tls12_session import WINDOWS_OPENSSL_350, validate_tls12_session
@@ -41,6 +43,9 @@ CHUNK_SIZE = 4 * 1024 * 1024
 _NEARBY_SCAN_SIZE = 256 * 1024
 _MAX_HINTED_PIDS = 8
 _MAX_HINTED_LOCATIONS = 8
+# Roblox commits multiple gigabytes of readable memory. Reading it from one
+# thread costs several seconds per handshake, so spread chunks over a pool
+_SCAN_READ_WORKERS = 8
 _scan_hints: dict[int, list[tuple[int, int, int]]] = {}
 # Store validated structure addresses, not TLS secrets or raw memory
 _scan_candidate_hints: dict[int, list[tuple[int, int, int]]] = {}
@@ -498,30 +503,77 @@ def _candidates(
                     yield candidate, region, offset
                 position = data.find(needle, position + 1)
 
+    chunks = _full_scan_chunks(pid, regions, len(needle))
+
+    workers = min(_SCAN_READ_WORKERS, len(chunks))
+    if workers <= 1:
+        for chunk in chunks:
+            if stop is not None and stop.is_set():
+                return
+            yield from _chunk_candidates(handle, needle, field_offset, chunk)
+        return
+
+    # Reads run concurrently, but results stay in scan order so cached hints
+    # still win and a stop event can cancel the generator promptly
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        for found in executor.map(
+            partial(_chunk_candidates, handle, needle, field_offset),
+            chunks,
+        ):
+            if stop is not None and stop.is_set():
+                return
+            yield from found
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _full_scan_chunks(
+    pid: int,
+    regions: list[tuple[int, int]],
+    needle_size: int,
+) -> list[tuple[tuple[int, int], int, int, int]]:
+    """Build prioritized read chunks covering every readable region."""
+    chunks: list[tuple[tuple[int, int], int, int, int]] = []
     for start, size in _prioritize_regions(pid, regions):
         region = (start, size)
         for offset in _prioritize_offsets(pid, region):
-            if stop is not None and stop.is_set():
-                return
-            to_read = min(CHUNK_SIZE + len(needle) - 1, size - offset)
-            if (
-                _win32.NtReadVirtualMemory(
-                    handle,
-                    ctypes.c_void_p(start + offset),
-                    read_buf,
-                    to_read,
-                    ctypes.byref(got),
-                )
-                != 0
-            ):
-                continue
-            data = ctypes.string_at(read_buf, min(got.value, ctypes.sizeof(read_buf)))
-            position = data.find(needle)
-            while position >= 0:
-                candidate = start + offset + position - field_offset
-                if candidate >= start:
-                    yield candidate, region, offset
-                position = data.find(needle, position + 1)
+            to_read = min(CHUNK_SIZE + needle_size - 1, size - offset)
+            chunks.append((region, offset, start + offset, to_read))
+    return chunks
+
+
+def _chunk_candidates(
+    handle: int,
+    needle: bytes,
+    field_offset: int,
+    chunk: tuple[tuple[int, int], int, int, int],
+) -> list[tuple[int, tuple[int, int], int]]:
+    """Search one memory chunk and return its candidate structure addresses."""
+    region, offset, address, size = chunk
+    data = _read_chunk(handle, address, size)
+    found: list[tuple[int, tuple[int, int], int]] = []
+    position = data.find(needle)
+    while position >= 0:
+        candidate = address + position - field_offset
+        if candidate >= region[0]:
+            found.append((candidate, region, offset))
+        position = data.find(needle, position + 1)
+    return found
+
+
+def _read_chunk(handle: int, address: int, size: int) -> bytes:
+    """Read one memory chunk into a private buffer for parallel scanning."""
+    if size <= 0:
+        return b''
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t()
+    if (
+        _win32.NtReadVirtualMemory(handle, ctypes.c_void_p(address), buf, size, ctypes.byref(got))
+        != 0
+    ):
+        return b''
+    return ctypes.string_at(buf, min(got.value, size))
 
 
 def _scan_handle(

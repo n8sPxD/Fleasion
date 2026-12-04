@@ -17,12 +17,14 @@ class _ConnectionKeyState:
     candidate: ConnectionSecrets | None = None
     excluded_addresses: set[int]
     lock: asyncio.Lock | None = None
+    scan_failed: bool = False
 
     def __init__(self) -> None:
         self.candidate_address = None
         self.candidate = None
         self.excluded_addresses = set()
         self.lock = None
+        self.scan_failed = False
 
     def ensure_lock(self) -> asyncio.Lock:
         if self.lock is None:
@@ -35,7 +37,7 @@ class KeyProvider:
 
     def __init__(self) -> None:
         self._stop = threading.Event()
-        self._scan_slots = asyncio.Semaphore(2)
+        self._scan_slots = asyncio.Semaphore(4)
         self._connections: dict[str, _ConnectionKeyState] = {}
 
     def _connection_state(self, client_random: str) -> _ConnectionKeyState:
@@ -55,6 +57,8 @@ class KeyProvider:
         started = time.monotonic()
         async with state.ensure_lock():
             if state.candidate is None:
+                if state.scan_failed:
+                    return b''
                 async with self._scan_slots:
                     if self._stop.is_set():
                         return b''
@@ -66,8 +70,12 @@ class KeyProvider:
                         exclude_addresses=state.excluded_addresses,
                     )
                 if candidate is None:
+                    # Do not rescan for the second secret of the same
+                    # connection; the structure is already gone
+                    state.scan_failed = True
                     return b''
                 state.candidate_address, state.candidate = candidate
+                state.scan_failed = False
 
             secret = state.candidate.get(label, b'')
         elapsed_ms = (time.monotonic() - started) * 1000
@@ -91,6 +99,7 @@ class KeyProvider:
             state.excluded_addresses.add(state.candidate_address)
             state.candidate_address = None
             state.candidate = None
+            state.scan_failed = False
 
             async with self._scan_slots:
                 if self._stop.is_set():
@@ -105,6 +114,7 @@ class KeyProvider:
             if candidate is None:
                 return False
             state.candidate_address, state.candidate = candidate
+            state.scan_failed = False
             return True
 
     def forget(self, client_random: str) -> None:

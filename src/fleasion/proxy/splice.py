@@ -292,6 +292,11 @@ class SpliceConnection:
             handshake = await self.keys.get(
                 self.client_random, f'{direction.name}_HANDSHAKE_TRAFFIC_SECRET'
             )
+            if not secret or not handshake:
+                # An empty secret would only produce record authentication
+                # failures, so report discovery failure instead
+                msg = 'TLS traffic secrets are unavailable'
+                raise TimeoutError(msg)
             direction.input_keys = TrafficKeys(secret, self.cipher)
             direction.writer.keys = TrafficKeys(secret, self.cipher)
             direction.handshake_keys = TrafficKeys(handshake, self.cipher)
@@ -308,7 +313,10 @@ class SpliceConnection:
             stale_direction.input_keys = None
             stale_direction.writer.keys = None
             stale_direction.handshake_keys = None
-        await self._prepare_keys(direction)
+        try:
+            await self._prepare_keys(direction)
+        except TimeoutError:
+            return False
         return (
             direction.input_keys is not None
             and direction.writer.keys is not None
@@ -471,6 +479,16 @@ class SpliceConnection:
             try:
                 decrypted = await self._decrypt_tls13_record(direction, record)
             except _TLSKeyCandidateError as exc:
+                if not self._http_started and not any(self._plain_bytes.values()):
+                    # Every candidate key failed before a single application
+                    # byte was decrypted, so the wire is still untouched. Keep
+                    # the client connected instead of dropping its request
+                    self._transparent_passthrough = True
+                    self._passthrough_reason = 'tls13_record_auth_failed'
+                    self._ready.set()
+                    direction.wire.write(record)
+                    await direction.wire.drain()
+                    return True
                 msg = (
                     'TLS record failed authentication with every validated connection key candidate'
                 )
