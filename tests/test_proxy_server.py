@@ -5,10 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 
 from fleasion.proxy import server as proxy_server
+from fleasion.proxy.addons import CacheScraper, TextureStripper
 from fleasion.proxy.h2_transport import _as_http1
 from fleasion.proxy.server import (
     ASSET_DELIVERY_HOST,
@@ -23,9 +25,13 @@ from fleasion.proxy.server import (
 )
 from fleasion.proxy.upstream import (
     AutoConnector,
+    HttpConnectConnector,
     HttpProxyConfig,
+    Socks5Connector,
+    Socks5ProxyConfig,
     UpstreamConnectResult,
     UpstreamEndpoint,
+    UpstreamMode,
 )
 from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi_host_cert
 
@@ -130,38 +136,80 @@ def test_transport_configuration_error_does_not_emit_firewall_failure():
     assert calls == [('assetdelivery.roblox.com', 'direct_ip: TimeoutError')]
 
 
-def test_explicit_tunnel_prefers_system_http_connect(monkeypatch):
-    calls = []
+@pytest.mark.parametrize(
+    'mode, proxy_fails, expected_routes',
+    [
+        (UpstreamMode.AUTO, False, ['system_http_connect']),
+        (UpstreamMode.AUTO, True, ['system_http_connect', 'direct_ip']),
+        (UpstreamMode.DIRECT_IP, False, ['direct_ip']),
+        (UpstreamMode.SYSTEM_PROXY, False, ['system_http_connect']),
+        (UpstreamMode.HTTP_CONNECT, False, ['http_connect']),
+        (UpstreamMode.SOCKS5, False, ['socks5']),
+    ],
+)
+def test_explicit_tunnel_respects_upstream_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: UpstreamMode,
+    proxy_fails: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+    expected_routes: list[str],
+) -> None:
+    calls: list[str] = []
+    host, port = 'apis.roblox.com', 8443
+    tunnel_timeout = 10.0
+    writer: asyncio.StreamWriter = create_autospec(asyncio.StreamWriter, instance=True)
 
-    def connect_through_proxy(*args):
-        calls.append(args)
-        return object()
+    def connect_direct(
+        target_host: str, target_port: int, *, timeout: float = tunnel_timeout
+    ) -> SimpleNamespace:
+        assert (target_host, target_port) == (host, port)
+        assert timeout == tunnel_timeout
+        calls.append('direct_ip')
+        return SimpleNamespace(reader=asyncio.StreamReader(), writer=writer)
 
-    async def fake_open_connection(*_args, **_kwargs):
-        return object(), object()
+    def connect_through_proxy(
+        connector: HttpConnectConnector | Socks5Connector,
+        target_host: str,
+        endpoints: tuple[UpstreamEndpoint, ...],
+        ssl_ctx: ssl.SSLContext | None,
+        timeout: float,
+    ) -> UpstreamConnectResult:
+        assert target_host == host
+        assert endpoints == (UpstreamEndpoint(host=host, port=port),)
+        assert ssl_ctx is None
+        assert timeout == tunnel_timeout
+        calls.append(connector.method)
+        if proxy_fails:
+            return UpstreamConnectResult(None, None, connector.method, host, error='refused')
+        return UpstreamConnectResult(asyncio.StreamReader(), writer, connector.method, host)
 
-    monkeypatch.setattr(proxy_server, '_blocking_http_connect_socket', connect_through_proxy)
-    monkeypatch.setattr(proxy_server.asyncio, 'open_connection', fake_open_connection)
-    proxy = FleasionProxy.__new__(FleasionProxy)
-    proxy._system_http_connector = SimpleNamespace(
-        proxy=HttpProxyConfig(host='127.0.0.1', port=7890)
+    ca_cert, ca_key = generate_ca(tmp_path)
+    default_cert = generate_multi_host_cert('default', {host}, ca_cert, ca_key, tmp_path)
+    proxy = FleasionProxy(
+        texture_stripper=create_autospec(TextureStripper, instance=True),
+        cache_scraper=create_autospec(CacheScraper, instance=True),
+        host_certs={},
+        default_cert=default_cert,
+        upstream_mode=mode,
+        system_http_proxy=HttpProxyConfig('127.0.0.1', 7890),
+        manual_http_proxy=HttpProxyConfig('127.0.0.1', 8080),
+        manual_socks5_proxy=Socks5ProxyConfig('127.0.0.1', 1080),
     )
+    monkeypatch.setattr(
+        proxy_server, '_open_explicit_proxy_tunnel', AsyncMock(side_effect=connect_direct)
+    )
+    # ruff: ignore[private-member-access]
+    open_tunnel = proxy._open_routed_explicit_proxy_tunnel  # pyright: ignore[reportPrivateUsage]
+    with (
+        patch.object(
+            HttpConnectConnector, 'connect', autospec=True, side_effect=connect_through_proxy
+        ),
+        patch.object(Socks5Connector, 'connect', autospec=True, side_effect=connect_through_proxy),
+    ):
+        result = asyncio.run(open_tunnel(host, port))
 
-    result = asyncio.run(proxy._open_routed_explicit_proxy_tunnel('apis.roblox.com', 443))
-
+    assert calls == expected_routes
     assert result.writer is not None
-    assert result.endpoint == 'system_http_connect 127.0.0.1:7890->apis.roblox.com:443'
-    assert calls == [
-        (
-            '127.0.0.1',
-            7890,
-            'apis.roblox.com',
-            443,
-            proxy_server._EXPLICIT_TUNNEL_CONNECT_TIMEOUT,
-            None,
-            None,
-        )
-    ]
 
 
 class ProxyServerRawHttpTests(unittest.TestCase):

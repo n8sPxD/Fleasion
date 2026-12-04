@@ -1,5 +1,7 @@
 """Windows-specific utilities."""
 
+from __future__ import annotations
+
 import ctypes
 import ctypes.wintypes
 import hashlib
@@ -11,15 +13,18 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import winreg
 import xml.etree.ElementTree as ET
-import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .logging import log_buffer
 from .paths import LOCAL_APPDATA, ROBLOX_PROCESS, ROBLOX_STUDIO_PROCESS, STORAGE_DB, STORAGE_DB_GDK
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 _ENV_PROXY_RELAUNCH_TTL_SECONDS = 45.0
 _env_proxy_relaunches: dict[str, float] = {}
@@ -239,7 +244,7 @@ class _PROCESSENTRY32(ctypes.Structure):
     ]
 
 
-def _iter_processes():
+def _iter_processes() -> Iterator[tuple[int, str]]:
     """Yield (pid, exe_name_lower) for every running process.
 
     Uses CreateToolhelp32Snapshot — no subprocess, no WMI.

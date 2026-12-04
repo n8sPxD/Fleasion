@@ -33,6 +33,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -62,7 +63,6 @@ from .upstream import (
     Socks5Connector,
     Socks5ProxyConfig,
     UnavailableConnector,
-    _blocking_http_connect_socket,
     UpstreamConnectResult,
     UpstreamEndpoint,
     UpstreamMode,
@@ -2482,45 +2482,51 @@ class FleasionProxy:
     async def _open_routed_explicit_proxy_tunnel(
         self, host: str, port: int
     ) -> _ExplicitTunnelConnectResult:
-        connector = self._system_http_connector
-        proxy = getattr(connector, 'proxy', None) if connector is not None else None
-        if proxy is None:
+        if self._upstream_mode == UpstreamMode.DIRECT_IP:
+            return await _open_explicit_proxy_tunnel(host, port)
+        if self._upstream_mode != UpstreamMode.AUTO:
+            return await self._open_tunnel_through_proxy(self._connector, host, port)
+
+        routes = [
+            partial(self._open_tunnel_through_proxy, connector, host, port)
+            for connector in (
+                self._system_http_connector,
+                self._manual_http_connector,
+                self._manual_socks5_connector,
+            )
+            if connector is not None
+        ]
+        if not routes:
             return await _open_explicit_proxy_tunnel(host, port)
 
-        loop = asyncio.get_running_loop()
-        endpoint = f'{proxy.host}:{proxy.port}->{host}:{port}'
-        raw_socket: Optional[socket.socket] = None
-        try:
-            raw_socket = await loop.run_in_executor(
-                None,
-                _blocking_http_connect_socket,
-                proxy.host,
-                proxy.port,
-                host,
-                port,
-                _EXPLICIT_TUNNEL_CONNECT_TIMEOUT,
-                proxy.username,
-                proxy.password,
-            )
-            reader, writer = await asyncio.open_connection(sock=raw_socket)
-            raw_socket = None
-            return _ExplicitTunnelConnectResult(
-                reader=reader,
-                writer=writer,
-                endpoint=f'system_http_connect {endpoint}',
-            )
-        except Exception as exc:
-            if raw_socket is not None:
-                raw_socket.close()
-            direct = await _open_explicit_proxy_tunnel(host, port)
-            if direct.writer is not None:
-                return direct
-            proxy_error = _format_exc(exc)
-            direct_error = direct.error or 'direct tunnel failed'
-            direct.error = (
-                f'system_http_connect {endpoint}: {proxy_error}; direct_ip: {direct_error}'
-            )
-            return direct
+        # Direct follows the system proxy so a dead proxy cannot blackhole the
+        # tunnel, and still leads the manual proxies
+        direct_index = 0 if self._system_http_connector is None else 1
+        routes.insert(direct_index, partial(_open_explicit_proxy_tunnel, host, port))
+
+        errors: list[str] = []
+        for dial in routes:
+            result = await dial()
+            if result.writer is not None:
+                return result
+            if result.error is not None:
+                errors.append(result.error)
+        return _ExplicitTunnelConnectResult(reader=None, writer=None, error='; '.join(errors))
+
+    @staticmethod
+    async def _open_tunnel_through_proxy(
+        connector: BaseUpstreamConnector, host: str, port: int
+    ) -> _ExplicitTunnelConnectResult:
+        result = await connector.connect(
+            host, (UpstreamEndpoint(host=host, port=port),), None, _EXPLICIT_TUNNEL_CONNECT_TIMEOUT
+        )
+        endpoint = f'{result.method} {result.endpoint}'
+        return _ExplicitTunnelConnectResult(
+            reader=result.reader,
+            writer=result.writer,
+            endpoint=endpoint,
+            error=f'{endpoint}: {result.error}' if result.error else None,
+        )
 
     async def _http_session(
         self,

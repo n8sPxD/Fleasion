@@ -68,6 +68,7 @@ def _read_winhttp_proxy() -> Optional[str]:
             ['netsh', 'winhttp', 'show', 'proxy'],
             capture_output=True,
             text=True,
+            errors='replace',
             timeout=5,
             creationflags=creationflags,
         )

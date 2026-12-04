@@ -83,6 +83,8 @@ def _target_port(endpoints: Sequence[UpstreamEndpoint]) -> int:
 
 
 def normalize_upstream_mode(value: object) -> UpstreamMode:
+    if isinstance(value, UpstreamMode):
+        return value
     try:
         return UpstreamMode(str(value or UpstreamMode.AUTO.value).lower())
     except ValueError:
