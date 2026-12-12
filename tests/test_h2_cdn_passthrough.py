@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -13,6 +16,9 @@ from fleasion.proxy.addons.texture_stripper import (
 from fleasion.proxy.h2_transport import H2FeatureBridge, _Request
 from fleasion.proxy.server import FleasionProxy, _read_headers_raw
 from fleasion.proxy.upstream import UpstreamConnectResult
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 CDN_HOST = 'contentdelivery.roblox.com'
 UNROUTED_PATH = '/v1/bytes/sc0/0123456789abcdef0123456789abcdef'
@@ -91,7 +97,7 @@ def _response(locations: dict[str, str]) -> bytes:
     ).encode()
 
 
-def test_has_cdn_route_reports_local_route_without_consuming_it(tmp_path):
+def test_has_cdn_route_reports_local_route_without_consuming_it(tmp_path: Path) -> None:
     replacement = tmp_path / 'silence.ogg'
     replacement.write_bytes(b'OggS')
     config = _Config({1234: str(replacement)})
@@ -108,7 +114,8 @@ def test_has_cdn_route_reports_local_route_without_consuming_it(tmp_path):
 
     match = stripper.check_cdn_request(CDN_HOST, routed_path)
     assert match is not None and match[0] == 'local'
-    assert not stripper.has_cdn_route(CDN_HOST, routed_path)
+    assert stripper.has_cdn_route(CDN_HOST, routed_path)
+    assert stripper.check_cdn_request(CDN_HOST, routed_path) == match
 
 
 def test_has_cdn_route_flags_synthetic_and_rig_detected_requests():
@@ -150,7 +157,7 @@ def test_has_pending_discards_routes_whose_batch_response_never_arrived(tmp_path
     assert TextureStripper._anim_local_pending == {}
 
 
-def test_untouched_cdn_request_streams_directly_once_routes_resolve(tmp_path):
+def test_untouched_cdn_request_streams_directly_once_routes_resolve(tmp_path: Path) -> None:
     replacement = tmp_path / 'silence.ogg'
     replacement.write_bytes(b'OggS')
     config = _Config({1234: str(replacement)})
@@ -175,7 +182,10 @@ def test_untouched_cdn_request_streams_directly_once_routes_resolve(tmp_path):
         assert await pending_check
         assert time.monotonic() - started < 0.5
 
-        assert not await bridge._can_stream_untouched_cdn(_get('/v1/bytes/sc1/routedasset'))
+        routed_path = '/v1/bytes/sc1/routedasset'
+        for _ in range(2):
+            assert not await bridge._can_stream_untouched_cdn(_get(routed_path))
+            assert stripper.check_cdn_request(CDN_HOST, routed_path) == ('local', str(replacement))
         assert await bridge._can_stream_untouched_cdn(_get(UNROUTED_PATH))
         assert await bridge._can_stream_untouched_cdn(_get(UNROUTED_PATH))
 

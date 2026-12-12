@@ -4,6 +4,8 @@ All cross-connection state is held at the class level (singleton dicts) behind a
 threading.Lock so it is safely shared across all MITM thread-pool workers.
 """
 
+from __future__ import annotations
+
 import gzip
 import hashlib
 import io
@@ -17,7 +19,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock, Thread
-from typing import ClassVar, Dict, Optional, Tuple
+from typing import ClassVar, Dict, Optional, Tuple, cast
 from urllib.parse import parse_qsl, urlparse, urlsplit
 
 from ...utils import APP_CACHE_DIR, format_count, log_buffer
@@ -52,10 +54,19 @@ type ReplacementRules = tuple[
 ]
 _SYNTHETIC_CDN_PATH_PREFIX = '/__fleasion__/asset/'
 _SYNTHETIC_CDN_ROUTE_LIMIT = 8192
+_LOCAL_CDN_ROUTE_LIMIT = 8192
+_REMOVAL_ID_SAMPLE_LIMIT = 8
 _SYNTHETIC_CDN_HOSTS = frozenset({'fts.rbxcdn.com', 'contentdelivery.roblox.com'})
 # A batch whose upstream response is lost would otherwise keep CDN requests
 # waiting for its routes for the rest of the session
 _PENDING_ROUTE_TTL_SECONDS = 30.0
+
+
+def _batch_request_id(value: object) -> str:
+    """Keep numeric zero, a valid V3 request ID, distinct from a missing ID."""
+    if isinstance(value, str | int) and not isinstance(value, bool):
+        return str(value)
+    return ''
 
 
 def is_synthetic_cdn_request(host: str, path: str) -> bool:
@@ -458,7 +469,8 @@ class TextureStripper:
     _pending: Dict[str, Tuple[str, str]] = {}  # requestId -> (kind, value)
     _pending_queued_at: Dict[str, float] = {}  # requestId -> monotonic queue time
     _cdn_redirects: Dict[str, str] = {}  # base_cdn_url -> redirect_url
-    _local_redirects: Dict[str, str] = {}  # base_cdn_url -> local_path
+    # A resolved URL can be fetched again without another asset batch
+    _local_redirects: ClassVar[OrderedDict[str, tuple[str, int]]] = OrderedDict()
     _solidmodel_injections: Dict[str, str] = {}  # base_cdn_url -> obj_path
     _solidmodel_force_v3: set = set()  # base_cdn_url values that should force v3 CSG export
     _batch_generations: Dict[str, int] = {}  # batch_id -> route generation
@@ -1320,6 +1332,15 @@ class TextureStripper:
             and cls._direct_asset_replacement(original_id, replacements_tuple) is None
         )
 
+    @classmethod
+    def _register_local_locked(cls, locations: tuple[str, ...], target: str) -> None:
+        """Keep a bounded set of local paths and hit counts for repeat downloads."""
+        for location in locations:
+            cls._local_redirects[location] = (target, 0)
+            cls._local_redirects.move_to_end(location)
+        while len(cls._local_redirects) > _LOCAL_CDN_ROUTE_LIMIT:
+            cls._local_redirects.popitem(last=False)
+
     def _issue_synthetic_location_locked(self, item: dict, kind: str, target: str) -> bool:
         """Assign a request-specific CDN URL for one replacement representation."""
         locations = batch_response_locations(item)
@@ -1349,7 +1370,7 @@ class TextureStripper:
     def process_batch_request(
         self,
         body: bytes,
-        req_headers: dict,
+        req_headers: dict[bytes, bytes],
         replacements_tuple: ReplacementRules,
         batch_id: str = '',
     ) -> tuple[bytes, bytes]:
@@ -1514,6 +1535,7 @@ class TextureStripper:
         filtered_slots: dict[int, int] = {}
         silenced = 0
         silenced_types: set[str] = set()
+        removed_ids: list[str] = []
         for old_idx, e in enumerate(data):
             if not isinstance(e, dict):
                 continue
@@ -1536,13 +1558,14 @@ class TextureStripper:
                 for source in (replacements, cdn_replacements, local_replacements)
             )
             if not has_replacement and self._should_remove(e, removals, map_index):
-                if silence_path is None:
-                    continue
                 silence_key = self._silence_route_key(e, aid)  # pyright: ignore[reportUnknownArgumentType]
                 # A dropped sound is a retryable "No response from AD" for Roblox,
                 # so games keep re-requesting it; silence loads once and succeeds
-                if silence_key is None:
-                    self._log_unsilenced_removal(e)  # pyright: ignore[reportUnknownArgumentType]
+                if silence_path is None or silence_key is None:
+                    if isinstance(aid, int) and len(removed_ids) < _REMOVAL_ID_SAMPLE_LIMIT:
+                        removed_ids.append(str(aid))
+                    if silence_key is None:
+                        self._log_unsilenced_removal(e)  # pyright: ignore[reportUnknownArgumentType]
                     continue
                 local_replacements[silence_key] = silence_path
                 synthetic_slot_removals.add(silence_key)
@@ -1561,7 +1584,9 @@ class TextureStripper:
                 f'(removed audio loads bundled silence; types={", ".join(sorted(silenced_types))})',
             )
         if len(data) < orig_len:
-            log_buffer.log('Remover', f'Removed {format_count(orig_len - len(data), "asset")}')
+            sample = f' (sample IDs={",".join(removed_ids)})' if removed_ids else ''
+            removed = format_count(orig_len - len(data), 'asset')
+            log_buffer.log('Remover', f'Removed {removed}{sample}')
             modified = True
 
         # Pre-build ORM channel override index.
@@ -1621,7 +1646,7 @@ class TextureStripper:
                 continue
             aid_raw = e.get('assetId')
             aid = self._normalize_asset_id(aid_raw)
-            req_id = e.get('requestId')
+            req_id = _batch_request_id(cast('object', e.get('requestId')))
             type_keys = self._get_type_keys(e)
             is_solidmodel = (e.get('assetTypeId') == 39) or (
                 self._REVERSE.get(str(e.get('assetType', '')).lower()) == 39
@@ -1857,7 +1882,7 @@ class TextureStripper:
     # Batch response (called from server MITM thread)
 
     def process_batch_response(
-        self, req_body: bytes, resp_body: bytes, req_headers: dict, batch_id: str = ''
+        self, req_body: bytes, resp_body: bytes, req_headers: dict[bytes, bytes], batch_id: str = ''
     ) -> Optional[bytes]:
         """Commit CDN URL -> redirect/local/solid mappings from batch response."""
         if not resp_body:
@@ -1881,7 +1906,8 @@ class TextureStripper:
                 if isinstance(req_data, list):
                     for req_item in req_data:
                         if isinstance(req_item, dict):
-                            req_ids_by_index.append(str(req_item.get('requestId', '')))
+                            raw_id = cast('object', req_item.get('requestId'))
+                            req_ids_by_index.append(_batch_request_id(raw_id))
                         else:
                             req_ids_by_index.append('')
             except Exception:
@@ -1949,12 +1975,15 @@ class TextureStripper:
             for idx, item in enumerate(resp_data):
                 if not isinstance(item, dict):
                     continue
-                req_id_raw = str(item.get('requestId', ''))
+                req_id_raw = _batch_request_id(cast('object', item.get('requestId')))
                 base_locs = tuple(
                     dict.fromkeys(
                         url.split('?')[0] for url in batch_response_locations(item) if url
                     )
                 )
+                # A new resolution can assign the same content URL to an unmodified asset
+                for base_loc in base_locs:
+                    self._local_redirects.pop(base_loc, None)
 
                 pending_key = ''
                 if req_id_raw:
@@ -1999,8 +2028,7 @@ class TextureStripper:
                                             item, 'local', _comp
                                         )
                                     ):
-                                        for base_loc in base_locs:
-                                            self._local_redirects[base_loc] = _comp
+                                        self._register_local_locked(base_locs, _comp)
                                     log_buffer.log(
                                         'Local',
                                         f'Will serve local for {base_locs[0][:60]}... '
@@ -2025,8 +2053,7 @@ class TextureStripper:
                                 self._synthetic_cdn_enabled
                                 and self._issue_synthetic_location_locked(item, 'local', local_path)
                             ):
-                                for base_loc in base_locs:
-                                    self._local_redirects[base_loc] = local_path
+                                self._register_local_locked(base_locs, local_path)
                             log_buffer.log(
                                 'Local',
                                 f'Will serve local for {base_locs[0][:60]}... '
@@ -2076,8 +2103,7 @@ class TextureStripper:
                             self._synthetic_cdn_enabled
                             and self._issue_synthetic_location_locked(item, 'local', url_value)
                         ):
-                            for base_loc in base_locs:
-                                self._local_redirects[base_loc] = url_value
+                            self._register_local_locked(base_locs, url_value)
                         log_buffer.log('Local', f'Will serve local for {base_locs[0][:60]}...')
                 elif url_type == 'solid':
                     for base_loc in base_locs:
@@ -2138,18 +2164,19 @@ class TextureStripper:
         return self._check_legacy_cdn_request(base_url)
 
     def _check_legacy_cdn_request(self, base_url: str) -> Optional[Tuple[str, str]]:
-        def _log_cdn_match(action: str, value) -> None:
+        def _log_cdn_match(action: str, value: str | tuple[str, str], hits: int = 0) -> None:
             try:
                 target = value[0] if action == 'anim_rig' and isinstance(value, tuple) else value
                 p = Path(str(target))
                 exists = p.exists()
                 size = p.stat().st_size if exists else 0
                 ext = p.suffix.lower()
-                category = 'TexPackTrace' if ext in ('.ktx', '.ktx2') else 'CDN'
+                category = 'TexPackTrace' if ext in {'.ktx', '.ktx2'} else 'CDN'
                 log_buffer.log(
                     category,
                     f'CDN short-circuit match: action={action} url={base_url[:120]} '
-                    f'target={_file_value(str(target))} exists={exists} bytes={size}',
+                    f'target={_file_value(str(target))} exists={exists} bytes={size}'
+                    + (f' hit={hits}' if hits else ''),
                 )
             except Exception as exc:
                 log_buffer.log('CDN', f'CDN short-circuit log failed for {base_url[:80]}: {exc}')
@@ -2164,14 +2191,15 @@ class TextureStripper:
             return ('anim_rig', anim_entry)
 
         with self._lock:
-            if base_url in self._local_redirects:
-                value = self._local_redirects.pop(base_url)
-                _log_cdn_match('local', value)
-                return ('local', value)
-            if base_url in self._cdn_redirects:
+            local = self._local_redirects.get(base_url)
+            if local is not None:
+                target, hits = local
+                self._local_redirects[base_url] = (target, hits + 1)
+                self._local_redirects.move_to_end(base_url)
+            elif base_url in self._cdn_redirects:
                 value = self._cdn_redirects.pop(base_url)
                 return ('cdn', value)
-            if base_url in self._solidmodel_injections:
+            elif base_url in self._solidmodel_injections:
                 if base_url in self._solidmodel_force_v3:
                     value = self._solidmodel_injections[base_url]
                     _log_cdn_match('solid_v3', value)
@@ -2179,7 +2207,10 @@ class TextureStripper:
                 value = self._solidmodel_injections[base_url]
                 _log_cdn_match('solid', value)
                 return ('solid', value)
-        return None
+            else:
+                return None
+        _log_cdn_match('local', target, hits + 1)
+        return ('local', target)
 
     def has_pending(self) -> bool:
         """Return True if any batch req_ids are awaiting CDN URL mapping.
@@ -2827,7 +2858,11 @@ class TextureStripper:
         Local routes are keyed by ``requestId``, so entries without one must
         still be dropped from the batch, and ``None`` means "not silenceable".
         """
-        if isinstance(aid, bool) or not isinstance(aid, int) or not e.get('requestId'):
+        if (
+            isinstance(aid, bool)
+            or not isinstance(aid, int)
+            or not _batch_request_id(e.get('requestId'))
+        ):
             return None
         at_name = str(e.get('assetType', '')).lower()
         is_audio = (
@@ -2847,7 +2882,7 @@ class TextureStripper:
         """Log each unseen request shape of a removal that silence could not cover."""
         signature = (
             f'assetType={e.get("assetType")!r} assetTypeId={e.get("assetTypeId")!r} '
-            f'requestId={"yes" if e.get("requestId") else "no"}'
+            f'requestId={"yes" if _batch_request_id(e.get("requestId")) else "no"}'
         )
         if signature in cls._unsilenced_types_logged:
             return

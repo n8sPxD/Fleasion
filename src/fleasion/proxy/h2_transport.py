@@ -583,8 +583,8 @@ class H2FeatureBridge:
     ) -> bool:
         """Decide whether a request can bypass HTTP/1 conversion safely.
 
-        Replacement routes are one-shot and must remain available for the
-        normal feature engine. Wait for pending asset batches before deciding.
+        Local routes can serve several downloads. Other routes may be consumed
+        by the feature engine, so only check for their presence here.
         """
         if self.host not in {'fts.rbxcdn.com', 'contentdelivery.roblox.com'}:
             return False

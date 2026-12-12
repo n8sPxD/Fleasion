@@ -2956,16 +2956,9 @@ class FleasionProxy:
                 # Without this, unreplaced assets pass through and Roblox caches them,
                 # requiring multiple rejoins to achieve full replacement coverage.
                 short_circuit = None
-                if host in CDN_HOSTS:
+                if host in CDN_HOSTS and method.upper() in {'GET', 'HEAD'}:
                     managed = is_synthetic_cdn_request(host, path)
-                    is_head = req_first.startswith(b'HEAD ')
-                    if not req_first.startswith(b'GET ') and not (managed and is_head):
-                        if managed:
-                            writer.write(_make_local_response(405))
-                            await writer.drain()
-                            if not _keep_alive(req_first, req_headers):
-                                break
-                            continue
+                    is_head = method.upper() == 'HEAD'
                     short_circuit = self.texture_stripper.check_cdn_request(host, path)
                     if short_circuit is None and self.texture_stripper.has_pending():
                         # Yield to event loop in short increments, retrying up to ~600ms.
@@ -2987,17 +2980,19 @@ class FleasionProxy:
                     if short_circuit is not None:
                         action, value = short_circuit
                         if action == 'local':
+                            asset_path = path.partition('?')[0][:160]
                             _serve_path = Path(str(value))
                             _serve_exists = _serve_path.exists()
                             _serve_size = _serve_path.stat().st_size if _serve_exists else 0
                             _serve_category = (
                                 'TexPackTrace'
-                                if _serve_path.suffix.lower() in ('.ktx', '.ktx2')
+                                if _serve_path.suffix.lower() in {'.ktx', '.ktx2'}
                                 else 'Local'
                             )
                             log_buffer.log(
                                 _serve_category,
-                                f'CDN local serve start: host={host} path={path[:160]} '
+                                f'CDN local serve start: host={host} path={asset_path} '
+                                f'method={method} '
                                 f'file={_serve_path.name} exists={_serve_exists} bytes={_serve_size}',
                             )
                             response = await asyncio.get_event_loop().run_in_executor(
@@ -3013,7 +3008,8 @@ class FleasionProxy:
                             )
                             log_buffer.log(
                                 _serve_category,
-                                f'CDN local serve complete: host={host} path={path[:160]} '
+                                f'CDN local serve complete: host={host} path={asset_path} '
+                                f'method={method} '
                                 f'file={_serve_path.name} status={_status_line} response_bytes={len(response)}',
                             )
                             writer.write(response)
@@ -3045,6 +3041,13 @@ class FleasionProxy:
                                 break
                             continue
                         # 'solid', 'solid_v3', and 'anim_rig' fall through - need upstream response
+
+                elif is_synthetic_cdn_request(host, path):
+                    writer.write(_make_local_response(405))
+                    await writer.drain()
+                    if not _keep_alive(req_first, req_headers):
+                        break
+                    continue
 
                 # Modify batch request body if needed
                 if is_batch:
